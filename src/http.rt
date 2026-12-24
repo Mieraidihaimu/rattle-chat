@@ -1,0 +1,140 @@
+use std::net::TcpStream;
+use std::io::{Read, Write, BufReader};
+use crate::chat::{cursor_ok, name_ok, text_ok, MAX_TEXT};
+use crate::store::Store;
+use crate::{handshake, ws};
+
+fn reply(socket: &mut TcpStream, status: &str, body: &str) {
+    let response = format!("HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n{}",
+                           status, body.len(), body);
+    let _ = socket.write_all(response.as_bytes());
+}
+
+pub fn error(socket: &mut TcpStream, code: u16) {
+    let status = match code {
+        404 => "404 Not Found",
+        405 => "405 Method Not Allowed",
+        411 => "411 Length Required",
+        413 => "413 Content Too Large",
+        415 => "415 Unsupported Media Type",
+        431 => "431 Request Header Fields Too Large",
+        503 => "503 Service Unavailable",
+        _ => "400 Bad Request",
+    };
+    reply(socket, status, &format!("{{\"error\":\"{}\"}}", status));
+}
+
+fn read_headers(input: &mut BufReader<TcpStream>) -> Result<String, u16> {
+    let mut bytes = Vec::new();
+    let mut byte = [0u8;1];
+    while bytes.len() < 8192 {
+        input.read_exact(&mut byte).map_err(|_| 400u16)?;
+        bytes.push(byte[0]);
+        if bytes.ends_with(b"\r\n\r\n") {
+            if !bytes.is_ascii() { return Err(400); }
+            bytes.truncate(bytes.len()-4);
+            return String::from_utf8(bytes).map_err(|_| 400u16);
+        }
+    }
+    Err(431)
+}
+
+type Headers<'a> = Vec<(&'a str, &'a str)>;
+
+fn header<'a>(headers: &Headers<'a>, name: &str) -> &'a str {
+    for (key, value) in headers {
+        if key.eq_ignore_ascii_case(name) { return value; }
+    }
+    ""
+}
+
+pub fn handle(socket: &mut TcpStream) -> Result<(), u16> {
+    let mut input = BufReader::new(socket.try_clone().map_err(|_|503u16)?);
+    let raw = read_headers(&mut input)?;
+    let mut lines = raw.split("\r\n");
+    let mut request = lines.next().ok_or(400u16)?.split(' ');
+    let method = request.next().ok_or(400u16)?;
+    let target = request.next().ok_or(400u16)?;
+    if request.next() != Some("HTTP/1.1") || request.next().is_some() { return Err(400); }
+    let mut headers = Vec::new();
+    for line in lines {
+        let (k, v) = line.split_once(':').ok_or(400u16)?;
+        if k.is_empty() || k.trim() != k || !header(&headers, k).is_empty() ||
+           v.trim().is_empty() || k.eq_ignore_ascii_case("transfer-encoding") {
+            return Err(400);
+        }
+        headers.push((k, v.trim()));
+    }
+    if header(&headers, "host").is_empty() { return Err(400); }
+    if method == "GET" && !matches!(header(&headers, "content-length"), "" | "0") { return Err(400); }
+    if target == "/health" {
+        if method != "GET" { return Err(405); }
+        Store::connect("").and_then(|mut s| s.ping()).ok_or(503u16)?;
+        reply(socket, "200 OK", "{\"status\":\"ok\"}");
+        return Ok(());
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let (room, action) = path.strip_prefix("/rooms/").and_then(|s| s.split_once('/')).ok_or(404u16)?;
+    if !name_ok(room) { return Err(400); }
+    let mut user = "";
+    let mut after = None;
+    let mut limit = None;
+    if !query.is_empty() {
+        for pair in query.split('&') {
+            let (key, value) = pair.split_once('=').ok_or(400u16)?;
+            match key {
+                "user" if action == "ws" && user.is_empty() && name_ok(value) => user = value,
+                "after" if after.is_none() && cursor_ok(value) => after = Some(value),
+                "limit" if action == "messages" && limit.is_none() => {
+                    let n = value.parse::<usize>().map_err(|_|400u16)?;
+                    if n < 1 || n > 100 { return Err(400); }
+                    limit = Some(n);
+                }
+                _ => return Err(400),
+            }
+        }
+    }
+
+    match (method, action) {
+        ("GET", "messages") => {
+            let mut store = Store::connect(room).ok_or(503u16)?;
+            let messages = store.history(after, limit.unwrap_or(50)).ok_or(503u16)?;
+            let mut body = String::from("[");
+            for m in messages {
+                if body.len() > 1 { body.push(','); }
+                body.push_str(&m.json(room));
+            }
+            body.push(']');
+            reply(socket, "200 OK", &body);
+        }
+        ("POST", "messages") => {
+            let author = header(&headers, "x-user");
+            if !query.is_empty() || !name_ok(author) { return Err(400); }
+            let media = header(&headers, "content-type").split(';').next().unwrap_or("").trim();
+            if !media.eq_ignore_ascii_case("text/plain") { return Err(415); }
+            let size = header(&headers, "content-length");
+            if size.is_empty() { return Err(411); }
+            if !size.bytes().all(|b| b.is_ascii_digit()) { return Err(400); }
+            let n = size.parse::<usize>().map_err(|_|413u16)?;
+            if n > MAX_TEXT { return Err(413); }
+            let mut body = vec![0u8;n];
+            input.read_exact(&mut body).map_err(|_|400u16)?;
+            let text = std::str::from_utf8(&body).map_err(|_|400u16)?;
+            if !text_ok(text) { return Err(400); }
+            let mut store = Store::connect(room).ok_or(503u16)?;
+            let m = store.publish(author, text).ok_or(503u16)?;
+            reply(socket, "201 Created", &m.json(room));
+        }
+        ("GET", "ws") => {
+            let upgrade = header(&headers, "connection").split(',').any(|v| v.trim().eq_ignore_ascii_case("upgrade"));
+            if user.is_empty() || !upgrade || !header(&headers, "upgrade").eq_ignore_ascii_case("websocket") ||
+               header(&headers, "sec-websocket-version") != "13" { return Err(400); }
+            let accept = handshake::accept(header(&headers, "sec-websocket-key")).ok_or(400u16)?;
+            ws::run(input, room.to_string(), user, after, &accept).ok_or(503u16)?;
+        }
+        (_, "messages") | (_, "ws") => return Err(405),
+        _ => return Err(404),
+    }
+    Ok(())
+}

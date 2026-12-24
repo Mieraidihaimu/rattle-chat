@@ -1,0 +1,36 @@
+#![dialect(Rust)]
+mod chat;
+mod store;
+mod ws;
+mod handshake;
+mod http;
+
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+fn main() {
+    let listener = TcpListener::bind("0.0.0.0:8080").expect("bind chat port");
+    println!("Listening on port 8080");
+    let active = Arc::new(AtomicUsize::new(0));
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else { continue; };
+        let timeout = Some(Duration::from_secs(10));
+        let _ = stream.set_read_timeout(timeout);
+        let _ = stream.set_write_timeout(timeout);
+        let _ = stream.set_nodelay(true);
+        if active.load(Ordering::Relaxed) >= 128 {
+            http::error(&mut stream, 503);
+            continue;
+        }
+        active.fetch_add(1, Ordering::Relaxed);
+        let count = active.clone();
+        std::thread::spawn(move || {
+            if let Err(code) = http::handle(&mut stream) {
+                http::error(&mut stream, code);
+            }
+            count.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+}

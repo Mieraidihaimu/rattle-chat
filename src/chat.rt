@@ -1,0 +1,43 @@
+pub const MAX_TEXT: usize = 4096;
+
+pub fn name_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+pub fn cursor_ok(s: &str) -> bool {
+    let Some((a, b)) = s.split_once('-') else { return false; };
+    [a, b].iter().all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<u64>().is_ok())
+}
+
+pub fn text_ok(text: &str) -> bool {
+    text.len() <= MAX_TEXT && !text.trim().is_empty()
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 32 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub struct Message {
+    pub id: String,
+    pub user: String,
+    pub text: String,
+}
+
+impl Message {
+    pub fn json(&self, room: &str) -> String {
+        format!("{{\"id\":\"{}\",\"room\":\"{}\",\"user\":\"{}\",\"text\":\"{}\"}}",
+                escape(&self.id), escape(room), escape(&self.user), escape(&self.text))
+    }
+}

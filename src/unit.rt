@@ -1,0 +1,30 @@
+#![dialect(Rust)]
+mod chat;
+mod handshake;
+
+use chat::{Message, cursor_ok, name_ok, text_ok};
+
+fn main() {
+    assert!(name_ok("dev-team_2"));
+    assert!(name_ok(&"a".repeat(32)));
+    for invalid in ["", ".", "../", "with space", "x&", "a:b", "a/b", "λ"] {
+        assert!(!name_ok(invalid));
+    }
+    assert!(!name_ok(&"a".repeat(33)));
+    assert!(cursor_ok("0-0"));
+    assert!(cursor_ok("1730700074399-41"));
+    for invalid in ["$", "1", "2-3-4", "1-", "-1", "2-+3", "18446744073709551616-0"] {
+        assert!(!cursor_ok(invalid));
+    }
+    assert!(!text_ok("\n \t"));
+    assert!(text_ok(&"é".repeat(2048)));
+    assert!(!text_ok(&"é".repeat(2049)));
+    let m = Message { id: "1-0".to_string(), user: "bob".to_string(),
+                      text: "a\"\\\n\r\t\0 ☃".to_string() };
+    assert_eq!(m.json("r"), r#"{"id":"1-0","room":"r","user":"bob","text":"a\"\\\n\r\t\u0000 ☃"}"#);
+    let accept = handshake::accept("dGhlIHNhbXBsZSBub25jZQ==").unwrap();
+    assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    assert!(handshake::accept("bad").is_none());
+    assert!(handshake::accept("dGhlIHNhbXBsZSBub25jZQ--").is_none());
+    println!("Rattle unit checks passed");
+}

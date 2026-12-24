@@ -1,0 +1,154 @@
+use std::net::{Shutdown, TcpStream};
+use std::io::{BufReader, Read, Write};
+use std::sync::{Arc, Mutex};
+use crate::chat::{MAX_TEXT, text_ok};
+use crate::store::Store;
+
+type Input = BufReader<TcpStream>;
+
+// The subscriber and the frame reader share one output. Closing it under
+// the same lock prevents a data frame from following a close frame.
+struct Output {
+    socket: TcpStream,
+    closed: bool,
+}
+
+impl Output {
+    fn send(&mut self, opcode: u8, data: &[u8]) -> Option<()> {
+        if self.closed { return None; }
+        let mut bytes = vec![0x80 | opcode];
+        if data.len() < 126 {
+            bytes.push(data.len() as u8);
+        } else {
+            bytes.push(126);
+            bytes.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        }
+        bytes.extend_from_slice(data);
+        self.socket.write_all(&bytes).ok()
+    }
+
+    fn close(&mut self, data: &[u8]) {
+        if !self.closed {
+            self.send(8, data);
+            self.closed = true;
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+struct Frame {
+    opcode: u8,
+    final_part: bool,
+    data: Vec<u8>,
+}
+
+fn read_frame(input: &mut Input) -> Result<Frame, u16> {
+    let mut header = [0u8;2];
+    input.read_exact(&mut header).map_err(|_| 1001u16)?;
+    let opcode = header[0] & 15;
+    let final_part = header[0] & 128 != 0;
+    let mut len = (header[1] & 127) as usize;
+    if header[0] & 112 != 0 || header[1] & 128 == 0 ||
+       (opcode >= 8 && (!final_part || len > 125)) {
+        return Err(1002);
+    }
+    if len == 127 { return Err(1009); }
+    if len == 126 {
+        input.read_exact(&mut header).map_err(|_| 1001u16)?;
+        len = u16::from_be_bytes(header) as usize;
+        if len < 126 { return Err(1002); }
+    }
+    if len > MAX_TEXT { return Err(1009); }
+    let mut mask = [0u8;4];
+    input.read_exact(&mut mask).map_err(|_| 1001u16)?;
+    let mut data = vec![0u8;len];
+    input.read_exact(&mut data).map_err(|_| 1001u16)?;
+    for i in 0..len {
+        data[i] ^= mask[i%4];
+    }
+    Ok(Frame { opcode, final_part, data })
+}
+
+fn receive(input: &mut Input, out: &Mutex<Output>, user: &str, store: &mut Store) -> u16 {
+    let mut pending = Vec::new();
+    let mut partial = false;
+    loop {
+        let frame = match read_frame(input) {
+            Ok(f) => f,
+            Err(code) => return code,
+        };
+        match frame.opcode {
+            8 => {
+                let data = &frame.data;
+                if data.len() == 1 { return 1002; }
+                if data.len() >= 2 {
+                    let n = u16::from_be_bytes([data[0], data[1]]);
+                    if !(1000..=1014).contains(&n) && !(3000..=4999).contains(&n) ||
+                        (1004..=1006).contains(&n) { return 1002; }
+                    if std::str::from_utf8(&data[2..]).is_err() { return 1007; }
+                }
+                out.lock().unwrap().close(data);
+                return 1000;
+            }
+            9 => {
+                if out.lock().unwrap().send(10, &frame.data).is_none() { return 1001; }
+                continue;
+            }
+            10 => continue,
+            2 => return 1003,
+            0 if partial => (),
+            1 if !partial => (),
+            _ => return 1002,
+        }
+        if pending.len()+frame.data.len() > MAX_TEXT { return 1009; }
+        pending.extend_from_slice(&frame.data);
+        partial = !frame.final_part;
+        if !partial {
+            let Ok(text) = std::str::from_utf8(&pending) else { return 1007; };
+            if !text_ok(text) { return 1008; }
+            if store.publish(user, text).is_none() { return 1011; }
+            pending.clear();
+        }
+    }
+}
+
+fn subscribe(out: Arc<Mutex<Output>>, mut store: Store, room: String, mut cursor: String) {
+    while !out.lock().unwrap().closed {
+        let Some(messages) = store.wait(&cursor) else {
+            out.lock().unwrap().close(&1011u16.to_be_bytes());
+            return;
+        };
+        for msg in messages {
+            let data = msg.json(&room);
+            let mut writer = out.lock().unwrap();
+            if writer.send(1, data.as_bytes()).is_none() {
+                writer.close(&1001u16.to_be_bytes());
+                return;
+            }
+            cursor = msg.id;
+        }
+    }
+}
+
+pub fn run(mut input: Input, room: String, user: &str, after: Option<&str>, accept: &str) -> Option<()> {
+    let mut feed = Store::connect(&room)?;
+    let mut publisher = Store::connect(&room)?;
+    publisher.ping()?;
+    // Snapshot the tail BEFORE the upgrade. An event published immediately
+    // upon seeing 101 must be included in the first blocking read.
+    let cursor = match after {
+        Some(id) => id.to_string(),
+        None => feed.tail()?,
+    };
+    let mut socket = input.get_ref().try_clone().ok()?;
+    socket.set_read_timeout(None).ok()?;
+    let response = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept);
+    if socket.write_all(response.as_bytes()).is_err() { return Some(()); }
+    let writer = Arc::new(Mutex::new(Output { socket, closed: false }));
+    let other = writer.clone();
+    let worker = std::thread::spawn(move || subscribe(other, feed, room, cursor));
+    let code = receive(&mut input, &writer, user, &mut publisher);
+    writer.lock().unwrap().close(&code.to_be_bytes());
+    let _ = worker.join();
+    Some(())
+}

@@ -1,0 +1,61 @@
+// RFC 6455 section 4.2.2. The handshake always hashes 24 + 36 ASCII bytes.
+// This fixed-length SHA-1 operation is used only for protocol compatibility.
+pub fn accept(key: &str) -> Option<String> {
+    if key.len() != 24 || !key.is_ascii() || !key.ends_with("==") ||
+       !key[..22].bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') ||
+       !b"AQgw".contains(&key.as_bytes()[21]) {
+        return None;
+    }
+    let mut data = [0u8; 128];
+    data[..24].copy_from_slice(key.as_bytes());
+    data[24..60].copy_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    data[60] = 0x80;
+    data[120..].copy_from_slice(&480u64.to_be_bytes());
+    let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+    for block in data.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            let j = 4*i;
+            w[i] = u32::from_be_bytes([block[j], block[j+1], block[j+2], block[j+3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for i in 0..80 {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                _ => (b ^ c ^ d, 0xca62c1d6),
+            };
+            let next = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(w[i]);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = next;
+        }
+        let state = [a, b, c, d, e];
+        for i in 0..5 {
+            h[i] = h[i].wrapping_add(state[i]);
+        }
+    }
+
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::new();
+    for word in h {
+        bytes.extend_from_slice(&word.to_be_bytes());
+    }
+    bytes.push(0);
+    let mut result = String::new();
+    for group in bytes.chunks(3) {
+        let value = u32::from_be_bytes([0, group[0], group[1], group[2]]);
+        for shift in [18, 12, 6, 0] {
+            result.push(alphabet[((value >> shift) & 63) as usize] as char);
+        }
+    }
+    result.pop();
+    result.push('=');
+    Some(result)
+}
